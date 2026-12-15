@@ -1,5 +1,6 @@
 "use client";
 import { useState, useEffect, useRef, ReactNode, FormEvent } from "react";
+import Image from "next/image";
 import {
   AudioLines,
   Play,
@@ -37,10 +38,14 @@ import {
   parts,
   dateText,
   today,
+  groupUpload,
+  suggestAsset,
+  hasStarted,
   timestamp,
   seconds,
 } from "./model";
-import Uploader, { fingerprint } from "./Uploader";
+import Uploader, { fingerprint, checkWorker } from "./Uploader";
+import { recall, remember, setWorkerKey } from "./transfer";
 
 type Save = (item: object, file?: File) => Promise<State>;
 type Panel =
@@ -55,6 +60,8 @@ type Panel =
   | "details"
   | "list"
   | "remove"
+  | "editSession"
+  | "editEvent"
   | "install";
 const pages = ["홈", "합주 영상", "악보함", "일정"],
   icons = [Home, Video, FileMusic, CalendarDays];
@@ -182,7 +189,13 @@ function Score({ e, open }: { e: Entry; open: () => void }) {
   return (
     <div className="score">
       <button className="scoreInfo" onClick={open}>
-        <img alt="" src={"/cover" + e.image + ".webp"} />
+        <Image
+          unoptimized
+          width={49}
+          height={49}
+          alt=""
+          src={"/cover" + e.image + ".webp"}
+        />
         <span>
           <b>{e.title}</b>
           <small>{e.artist}</small>
@@ -204,7 +217,7 @@ function VideoCard({ e, open }: { e: Entry; open: () => void }) {
   return (
     <button className="videoCard" onClick={open}>
       <div className="thumb">
-        <img src={art(e)} alt="" />
+        <Image unoptimized width={900} height={504} src={art(e)} alt="" />
         {e.surround && <Panorama />}
         <span className="hoverPlay">
           <Play fill="currentColor" size={24} />
@@ -279,6 +292,7 @@ function Details({
   const player = useRef<HTMLIFrameElement>(null);
   const clock = useRef(0);
   const [repeat, setRepeat] = useState(0);
+  const [sending, setSending] = useState(false);
   const comments = entries.filter((x) => x.parent === e.id);
   const chapters = e.chapters || [],
     scores = entries.filter(
@@ -290,6 +304,7 @@ function Details({
     );
   useEffect(() => {
     if (e.sample) return;
+    const chapters = e.chapters || [];
     const handle = (event: MessageEvent) => {
       if (
         event.origin !== "https://www.youtube.com" ||
@@ -301,8 +316,11 @@ function Details({
         const t = data.info?.currentTime;
         if (typeof t === "number") {
           clock.current = Math.floor(t);
-          const end = clip === null ? undefined : chapters[clip + 1]?.second;
-          if (clip !== null && end && t >= end && t >= pos)
+          const end =
+            clip === null
+              ? undefined
+              : (chapters[clip + 1]?.second ?? e.duration);
+          if (clip !== null && chapters[clip] && end && t >= end && t >= pos)
             player.current?.contentWindow?.postMessage(
               JSON.stringify({
                 event: "command",
@@ -329,7 +347,9 @@ function Details({
   }
   async function comment(ev: FormEvent<HTMLFormElement>) {
     ev.preventDefault();
+    if (sending) return;
     const f = ev.currentTarget;
+    setSending(true);
     try {
       await save({
         kind: "comment",
@@ -341,6 +361,8 @@ function Details({
       setError("");
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      setSending(false);
     }
   }
   return (
@@ -460,6 +482,11 @@ function Details({
           )}
         </>
       )}
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
       <Meta e={e} />
       <div className="tabs">
         {["세트리스트", "피드백 " + comments.length, "관련 악보"].map(
@@ -534,11 +561,10 @@ function Details({
                 placeholder="이 구간에 피드백 남기기"
                 maxLength={1000}
               />
-              <button className="primary" aria-label="등록">
+              <button className="primary" disabled={sending} aria-label="등록">
                 <Send size={18} />
               </button>
             </div>
-            {error && <p className="error">{error}</p>}
           </form>
           {comments.map((c) => (
             <div key={c.id} className="comment">
@@ -602,6 +628,11 @@ export default function Archive({
     [stars, star] = useState<string[]>([]),
     [working, lock] = useState(false);
   const [drop, dropped] = useState<File>(),
+    [dropWav, setDropWav] = useState<File>(),
+    [draft, setDraft] = useState(suggestAsset("")),
+    [expired, deny] = useState(false),
+    [now, tick] = useState(() => Date.now()),
+    revision = useRef(0),
     touch = useRef(0);
   const entries = [...state.entries, ...(state.samples ? samples : [])];
   const sessions = entries.filter((e) => e.kind === "session"),
@@ -647,32 +678,108 @@ export default function Archive({
           )
         : events.filter(match);
   useEffect(() => {
-    seenAt(Number(localStorage.seen || 0));
-    star(JSON.parse(localStorage.stars || "[]"));
-    const recheck = () => {
-      if (!document.hidden)
-        fetch("/api/archive")
-          .then((r) => (r.ok ? r.json() : null))
-          .then((data) => {
-            if (data) set(data as State);
-          })
-          .catch(() => {});
+    const syncPreferences = () => {
+      seenAt(Number(recall("seen") || 0));
+      try {
+        const saved = JSON.parse(recall("stars") || "[]");
+        if (Array.isArray(saved))
+          star(saved.filter((x) => typeof x === "string"));
+      } catch {
+        remember("stars");
+      }
     };
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || event.key === "seen" || event.key === "stars")
+        syncPreferences();
+    };
+    const frame = window.requestAnimationFrame(syncPreferences);
+    window.addEventListener("storage", onStorage);
+    const recheck = async () => {
+      if (document.hidden) return;
+      tick(Date.now());
+      const sequence = ++revision.current;
+      try {
+        const r = await fetch("/api/archive", { cache: "no-store" });
+        if (sequence !== revision.current) return;
+        if (r.status === 401 || r.status === 403 || r.redirected) {
+          deny(true);
+          return;
+        }
+        if (!r.ok) return;
+        const fresh = (await r.json()) as State;
+        if (sequence !== revision.current) return;
+        if (fresh.owner !== initial.owner || fresh.user !== initial.user) {
+          deny(true);
+          return;
+        }
+        set(fresh);
+      } catch {
+        /* Preserve unsaved changes when offline. */
+      }
+    };
+    const timer = setInterval(recheck, 60000);
     document.addEventListener("visibilitychange", recheck);
-    return () => document.removeEventListener("visibilitychange", recheck);
-  }, []);
+    window.addEventListener("online", recheck);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("storage", onStorage);
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", recheck);
+      window.removeEventListener("online", recheck);
+    };
+  }, [initial.user, initial.owner]);
+  useEffect(() => {
+    if (expired) setWorkerKey("");
+  }, [expired]);
   useEffect(() => {
     if (notice) {
       const id = setTimeout(() => tell(""), 3200);
       return () => clearTimeout(id);
     }
   }, [notice]);
+  function chooseAsset(file: File | undefined, kind: "score" | "sound") {
+    if (!file) return;
+    try {
+      if (groupUpload([file]).kind !== kind)
+        throw Error(
+          kind === "score"
+            ? "PDF, PNG 또는 JPG 악보를 선택하세요."
+            : "MP3 또는 AAC 음원을 선택하세요.",
+        );
+      if (file.size > (kind === "score" ? 20 : 50) * 1024 ** 2)
+        throw Error(
+          kind === "score"
+            ? "악보는 20MB까지 올릴 수 있습니다."
+            : "음원은 50MB까지 올릴 수 있습니다.",
+        );
+      const suggested = suggestAsset(file.name);
+      const previous = suggestAsset(drop?.name || "");
+      setDraft((current) => ({
+        title:
+          current.title === previous.title ? suggested.title : current.title,
+        artist:
+          current.artist === previous.artist
+            ? suggested.artist
+            : current.artist,
+        part: current.part === previous.part ? suggested.part : current.part,
+      }));
+      dropped(file);
+      err("");
+    } catch (e) {
+      err((e as Error).message);
+    }
+  }
+  function clearFiles() {
+    dropped(undefined);
+    setDropWav(undefined);
+    setDraft(suggestAsset(""));
+  }
   function panel(p: Panel | null) {
     if (working) return;
     err("");
     show(p);
     if (!p) {
-      dropped(undefined);
+      clearFiles();
       if (modal === "search") search("");
     }
   }
@@ -697,6 +804,7 @@ export default function Archive({
     slide((index + n + featured.length) % featured.length);
   }
   async function save(data: object, file?: File): Promise<State> {
+    revision.current++;
     const fd = new FormData();
     if (file) {
       fd.append("data", JSON.stringify(data));
@@ -709,18 +817,33 @@ export default function Archive({
         ? { "X-Band": "1" }
         : { "X-Band": "1", "Content-Type": "application/json" },
     });
-    const value = (await r.json()) as State & { error?: string };
-    if (!r.ok) throw Error(value.error || "저장에 실패했습니다.");
+    revision.current++;
+    if (r.status === 401 || r.redirected) {
+      deny(true);
+      throw Error("다시 로그인하세요.");
+    }
+    const value = (await r.json().catch(() => ({
+      error:
+        "서버 응답을 확인하지 못했습니다. 목록을 확인한 뒤 다시 시도하세요.",
+    }))) as State & { error?: string };
+    if (r.status === 403 && value.error === "밴드에 접근할 수 없습니다.")
+      deny(true);
+    if (!r.ok || !Array.isArray(value.entries))
+      throw Error(value.error || "저장에 실패했습니다.");
     set(value);
     return value;
   }
   function done(msg = "등록했습니다") {
     lock(false);
     show(null);
-    dropped(undefined);
+    clearFiles();
     slide(0);
     tell(msg);
-    choose("전체");
+    if (modal === "sound") {
+      setPage(2);
+      choose("음원");
+      window.scrollTo(0, 0);
+    } else choose("전체");
     search("");
   }
   async function run(
@@ -749,11 +872,13 @@ export default function Archive({
     if (modal === "account") {
       run(async () => {
         const chosen = form.get("pair") as File;
+        if (chosen?.size > 128) throw Error("pair.key 파일을 확인하세요.");
         const key = (
           chosen?.size ? await chosen.text() : String(form.get("key") || "")
         ).trim();
         if (key && !/^[\w-]{43}$/.test(key))
           throw Error("pair.key 파일을 확인하세요.");
+        if (key) await checkWorker(key);
         const workerKey = key ? await fingerprint(key) : undefined;
         await save({
           kind: "settings",
@@ -761,12 +886,15 @@ export default function Archive({
           samples: !!v.samples,
           workerKey,
         });
-        if (key) sessionStorage.bandToken = key;
+        if (key) setWorkerKey(key);
       });
+    } else if (modal === "editEvent" && active) {
+      run(() => save({ ...v, kind: modal, id: active.id }));
     } else if (modal === "event") {
       run(() => save({ ...v, kind: "event" }));
     } else {
-      const { file: _, ...data } = v;
+      const data = { ...v };
+      delete data.file;
       run(() =>
         save({ ...data, kind: modal, image: Number(v.image) }, drop || file),
       );
@@ -778,6 +906,8 @@ export default function Archive({
     score: "악보 올리기",
     sound: "음원 공유",
     event: "새 일정",
+    editEvent: "일정 수정",
+    editSession: "합주 정보 수정",
     account: "밴드 설정",
     notifications: "알림",
     search: "통합 검색",
@@ -809,7 +939,7 @@ export default function Archive({
         const a = stars.includes(e.id)
           ? stars.filter((s) => s !== e.id)
           : [...stars, e.id];
-        localStorage.stars = JSON.stringify(a);
+        remember("stars", JSON.stringify(a));
         star(a);
         tell(
           a.includes(e.id)
@@ -821,25 +951,39 @@ export default function Archive({
       {stars.includes(e.id) ? <BookmarkCheck /> : <Bookmark />}
     </button>
   );
+  if (expired)
+    return (
+      <main className="wrap empty stack">
+        <h2>접근 권한을 다시 확인해 주세요</h2>
+        <p>계정이 바뀌었거나 밴드 접근이 종료되었습니다.</p>
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="primary"
+        >
+          다시 확인
+        </button>
+      </main>
+    );
+  const past = (e: Entry) => hasStarted(e.date, e.time || "00:00", now);
   return (
     <div
       className="app"
       onDragOver={(ev) => {
-        if (!modal) ev.preventDefault();
+        if (ev.dataTransfer.types.includes("Files")) ev.preventDefault();
       }}
       onDrop={(ev) => {
-        if (modal) return;
         ev.preventDefault();
-        const file = ev.dataTransfer.files[0];
-        if (file) {
-          dropped(file);
-          panel(
-            /\.mp4$/i.test(file.name)
-              ? "video"
-              : /\.(mp3|aac)$/i.test(file.name)
-                ? "sound"
-                : "score",
-          );
+        if (modal || !ev.dataTransfer.files.length) return;
+        try {
+          const result = groupUpload(Array.from(ev.dataTransfer.files));
+          panel(result.kind);
+          if (result.kind === "video") {
+            dropped(result.file);
+            setDropWav(result.wav);
+          } else chooseAsset(result.file, result.kind);
+        } catch (e) {
+          tell((e as Error).message);
         }
       }}
     >
@@ -886,7 +1030,7 @@ export default function Archive({
               aria-label="알림"
               onClick={() => {
                 panel("notifications");
-                localStorage.seen = String(Date.now());
+                remember("seen", String(Date.now()));
                 seenAt(Date.now());
               }}
             >
@@ -902,7 +1046,13 @@ export default function Archive({
               aria-label="내 계정과 설정"
               onClick={() => panel("account")}
             >
-              <img alt="" src="/cover3.webp" />
+              <Image
+                unoptimized
+                width={38}
+                height={38}
+                alt=""
+                src="/cover3.webp"
+              />
             </button>
           </div>
         </div>
@@ -919,7 +1069,17 @@ export default function Archive({
                   if (Math.abs(dx) > 70) cycle(dx < 0 ? 1 : -1);
                 }}
               >
-                <img className="heroArt" key={hero.id} src={art(hero)} alt="" />
+                <Image
+                  unoptimized
+                  width={2100}
+                  height={697}
+                  loading="eager"
+                  fetchPriority="high"
+                  className="heroArt"
+                  key={hero.id}
+                  src={art(hero)}
+                  alt=""
+                />
                 <div className="shade" />
                 <div className="heroBody">
                   <div className="kicker">
@@ -1009,10 +1169,10 @@ export default function Archive({
             <section className="upcoming">
               <Title onClick={() => go(3)}>다가오는 일정</Title>
               {events
-                .filter((e) => e.date >= today())
+                .filter((e) => !past(e))
                 .slice(0, 2)
                 .map(eventRow)}
-              {!events.some((e) => e.date >= today()) && (
+              {!events.some((e) => !past(e)) && (
                 <button className="empty" onClick={() => panel("event")}>
                   <Plus />
                   합주 일정 추가
@@ -1096,10 +1256,8 @@ export default function Archive({
                 {["예정된 일정", "지난 일정"].map((s, i) => (
                   <div className="upcoming" key={s}>
                     <Title>{s}</Title>
-                    {results
-                      .filter((e) => e.date < today() === !!i)
-                      .map(eventRow)}
-                    {!results.some((e) => e.date < today() === !!i) && (
+                    {results.filter((e) => past(e) === !!i).map(eventRow)}
+                    {!results.some((e) => past(e) === !!i) && (
                       <p>해당 일정이 없습니다.</p>
                     )}
                   </div>
@@ -1164,19 +1322,21 @@ export default function Archive({
               ))}
             </div>
           )}
-          {modal === "video" && (
+          {(modal === "video" || modal === "editSession") && (
             <Uploader
               state={state}
               save={save}
               lock={lock}
               done={done}
+              edit={modal === "editSession" ? (active ?? undefined) : undefined}
               drop={drop}
+              dropWav={dropWav}
               account={() => panel("account")}
             />
           )}
-          {["score", "sound", "event"].includes(modal) && (
+          {["score", "sound", "event", "editEvent"].includes(modal) && (
             <form className="stack" onSubmit={submit}>
-              {modal === "event" ? (
+              {modal === "event" || modal === "editEvent" ? (
                 <>
                   <label>
                     일정 이름
@@ -1184,6 +1344,7 @@ export default function Archive({
                       name="title"
                       required
                       maxLength={100}
+                      defaultValue={modal === "editEvent" ? active?.title : ""}
                       placeholder="정기 합주"
                     />
                   </label>
@@ -1194,7 +1355,9 @@ export default function Archive({
                         type="date"
                         name="date"
                         required
-                        defaultValue={today()}
+                        defaultValue={
+                          modal === "editEvent" ? active?.date : today()
+                        }
                       />
                     </label>
                     <label>
@@ -1203,13 +1366,20 @@ export default function Archive({
                         type="time"
                         name="time"
                         required
-                        defaultValue="16:00"
+                        defaultValue={
+                          modal === "editEvent" ? active?.time : "16:00"
+                        }
                       />
                     </label>
                   </div>
                   <label>
                     장소
-                    <input required name="venue" placeholder="합주실 이름" />
+                    <input
+                      required
+                      name="venue"
+                      defaultValue={modal === "editEvent" ? active?.venue : ""}
+                      placeholder="합주실 이름"
+                    />
                   </label>
                 </>
               ) : (
@@ -1219,7 +1389,15 @@ export default function Archive({
                     onDragOver={(e) => e.preventDefault()}
                     onDrop={(e) => {
                       e.preventDefault();
-                      dropped(e.dataTransfer.files[0]);
+                      e.stopPropagation();
+                      if (e.dataTransfer.files.length !== 1) {
+                        err("파일은 한 번에 한 개씩 올려 주세요.");
+                        return;
+                      }
+                      chooseAsset(
+                        e.dataTransfer.files[0],
+                        modal === "sound" ? "sound" : "score",
+                      );
                     }}
                   >
                     <Upload />
@@ -1236,7 +1414,13 @@ export default function Archive({
                       accept={
                         modal === "score" ? ".pdf,.png,.jpg,.jpeg" : ".mp3,.aac"
                       }
-                      onChange={(e) => dropped(e.target.files?.[0])}
+                      onChange={(e) => {
+                        chooseAsset(
+                          e.target.files?.[0],
+                          modal === "sound" ? "sound" : "score",
+                        );
+                        e.target.value = "";
+                      }}
                     />
                   </label>
                   <label>
@@ -1245,6 +1429,10 @@ export default function Archive({
                       required
                       name="title"
                       placeholder="곡명 입력"
+                      value={draft.title}
+                      onChange={(e) =>
+                        setDraft({ ...draft, title: e.target.value })
+                      }
                       maxLength={100}
                     />
                   </label>
@@ -1255,11 +1443,22 @@ export default function Archive({
                         required
                         name="artist"
                         placeholder="아티스트 입력"
+                        maxLength={120}
+                        value={draft.artist}
+                        onChange={(e) =>
+                          setDraft({ ...draft, artist: e.target.value })
+                        }
                       />
                     </label>
                     <label>
                       파트
-                      <select name="part">
+                      <select
+                        name="part"
+                        value={draft.part}
+                        onChange={(e) =>
+                          setDraft({ ...draft, part: e.target.value })
+                        }
+                      >
                         {parts.map((s) => (
                           <option key={s}>{s}</option>
                         ))}
@@ -1277,7 +1476,13 @@ export default function Archive({
                           defaultChecked={n === 0}
                           aria-label={"표지 " + n}
                         />
-                        <img alt="" src={"/cover" + n + ".webp"} />
+                        <Image
+                          unoptimized
+                          width={64}
+                          height={64}
+                          alt=""
+                          src={"/cover" + n + ".webp"}
+                        />
                       </label>
                     ))}
                   </div>
@@ -1289,16 +1494,30 @@ export default function Archive({
               )}
               <button
                 className="primary full"
-                disabled={busy || (!drop && modal !== "event")}
+                disabled={
+                  busy || (!drop && (modal === "score" || modal === "sound"))
+                }
               >
-                {busy ? "저장 중…" : modal === "event" ? "일정 추가" : "업로드"}
+                {busy
+                  ? "저장 중…"
+                  : modal === "event"
+                    ? "일정 추가"
+                    : modal === "editEvent"
+                      ? "변경 저장"
+                      : "업로드"}
               </button>
             </form>
           )}
           {modal === "account" && (
             <div className="stack">
               <div className="accountName">
-                <img src="/cover3.webp" alt="" />
+                <Image
+                  unoptimized
+                  width={38}
+                  height={38}
+                  src="/cover3.webp"
+                  alt=""
+                />
                 <b>{state.user}</b>
                 <em>{state.owner ? "관리자" : "멤버"}</em>
               </div>
@@ -1418,7 +1637,13 @@ export default function Archive({
           )}
           {modal === "install" && (
             <div className="stack instructions">
-              <img src="/icon-180.png" width={80} alt="" />
+              <Image
+                unoptimized
+                src="/icon-180.png"
+                width={80}
+                height={80}
+                alt=""
+              />
               <h3>Band Archive</h3>
               <p>
                 아이폰의 Safari에서 이 사이트를 열고 <Share size={18} /> 공유
@@ -1520,11 +1745,15 @@ export default function Archive({
                       className="pdf"
                     />
                   ) : (
-                    <img
-                      className="sheetImg"
-                      src={fileURL(active)}
-                      alt={active.title}
-                    />
+                    <div className="sheetImg">
+                      <Image
+                        fill
+                        unoptimized
+                        style={{ objectFit: "contain" }}
+                        src={fileURL(active)}
+                        alt={active.title}
+                      />
+                    </div>
                   )}
                   <div className="flex">
                     <a
@@ -1564,6 +1793,21 @@ export default function Archive({
                     ))}
                 </>
               )}
+              {active.mine &&
+                (active.kind === "session" || active.kind === "event") && (
+                  <button
+                    className="secondary"
+                    onClick={() =>
+                      panel(
+                        active.kind === "session" ? "editSession" : "editEvent",
+                      )
+                    }
+                  >
+                    {active.kind === "session"
+                      ? "합주 정보 및 세트리스트 수정"
+                      : "일정 수정"}
+                  </button>
+                )}
               {active.mine && (
                 <button className="link danger" onClick={() => panel("remove")}>
                   <Trash2 size={16} />
@@ -1594,6 +1838,11 @@ export default function Archive({
               </button>
             </div>
           )}
+          {notice && (
+            <p className="accent" role="status">
+              {notice}
+            </p>
+          )}
           {error && (
             <p className="error" role="alert">
               {error}
@@ -1601,7 +1850,7 @@ export default function Archive({
           )}
         </Modal>
       )}
-      {notice && (
+      {notice && !modal && (
         <div className="toast" role="status">
           <Check size={17} />
           {notice}

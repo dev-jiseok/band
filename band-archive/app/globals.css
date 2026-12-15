@@ -997,6 +997,7 @@ hr {
 }
 .covers img {
   width: 100%;
+  height: auto;
   aspect-ratio: 1;
   border-radius: 7px;
 }
@@ -1046,6 +1047,8 @@ progress {
 }
 .pdf,
 .sheetImg {
+  position: relative;
+  overflow: hidden;
   background: white;
   border: none;
   border-radius: 8px;

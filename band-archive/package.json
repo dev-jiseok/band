@@ -6,6 +6,9 @@
     "node": ">=22.13.0"
   },
   "scripts": {
+    "qa": "node scripts/qa-suite.mjs",
+    "qa:preview": "node scripts/qa-suite.mjs --preview",
+    "test": "node --test tests/*.test.ts",
     "install:ci": "node scripts/install-ci.mjs",
     "dev": "node scripts/run-framework.mjs dev",
     "build": "node scripts/run-framework.mjs build",

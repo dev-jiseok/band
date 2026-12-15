@@ -19,6 +19,31 @@ def sphere_fixture(path):
     path.write_bytes(data[:end]+payload+data[end:])
 
 class WorkerTest(unittest.TestCase):
+    def test_copy_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)/"job"
+            worker.receive(folder,"mp4",0,9,b"first")
+            worker.receive(folder,"mp4",0,9,b"first")
+            state=worker.status(folder)
+            self.assertEqual(state["status"],"copying")
+            self.assertEqual(state["copies"],{"mp4":{"size":5,"total":9}})
+            self.assertFalse((folder/"source.mp4").exists())
+            for pos,total,data in [(0,9,b"other"),(5,10,b"last"),(6,9,b"xx")]:
+                with self.assertRaisesRegex(sync.Failure,"CHUNK_MISMATCH"):
+                    worker.receive(folder,"mp4",pos,total,data)
+            worker.receive(folder,"mp4",5,9,b"last")
+            worker.receive(folder,"mp4",5,9,b"last")
+            worker.receive(folder,"wav",0,3,b"wav")
+            self.assertEqual((folder/"source.mp4").read_bytes(),b"firstlast")
+            # Simulate exit directly before the last rename.
+            (folder/"external.wav").replace(folder/"external.part")
+            self.assertEqual(worker.status(folder)["copies"]["wav"],{"size":3,"total":3})
+            self.assertEqual((folder/"external.wav").read_bytes(),b"wav")
+            with self.assertRaisesRegex(sync.Failure,"CHUNK_MISMATCH"):
+                worker.receive(folder,"mp4",5,9,b"diff")
+            with self.assertRaisesRegex(sync.Failure,"LENGTH"):
+                worker.receive(folder,"wav",-1,3,b"diff")
+
     def test_job(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -55,5 +80,37 @@ class WorkerTest(unittest.TestCase):
                 self.assertEqual(stamp,out.stat().st_mtime_ns)
                 self.assertEqual(worker.read(folder)["attempt"],3)
                 self.assertTrue(wav.is_file() and mp4.is_file())
+                # Restart clears all in-process trust. Revalidate once and
+                # reuse the same artifact without replaying fresh renders.
+                worker.validated.clear()
+                self.assertFalse(worker.verified(d))
+                restored=worker.status(folder)
+                self.assertEqual(restored["status"],"pending")
+                self.assertTrue("proof" not in restored)
+                self.assertEqual(complete()["status"],"ready")
+                self.assertTrue(worker.verified(d))
+                self.assertEqual(stamp,out.stat().st_mtime_ns)
+                self.assertEqual(worker.status(folder)["status"],"ready")
+                # Reconstructed interrupted state after a previous approval.
+                last=worker.read(folder)
+                last.update(status="validating")
+                worker.save(folder,last)
+                self.assertEqual(worker.status(folder)["status"],"pending")
+                self.assertEqual(complete()["status"],"ready")
+                self.assertEqual(worker.read(folder)["job"],d["job"])
+                # A changed output cannot be served without being repaired.
+                out.write_bytes(b"broken output")
+                self.assertFalse(worker.verified(d))
+                self.assertEqual(worker.status(folder)["status"],"pending")
+                self.assertEqual(complete()["status"],"ready")
+                self.assertEqual(sync.checksum(out),json.loads(d["proof"]["message"])["digest"])
+                # A changed source is never used for the old approved job.
+                with wav.open("ab") as f:f.write(b"unexpected")
+                worker.start(folder,"analyze")
+                failed=complete()
+                self.assertEqual(failed["error"],"INPUT_CHANGED")
+                self.assertNotIn("confidence",failed)
+                with self.assertRaisesRegex(sync.Failure,"APPROVAL_REQUIRED"):
+                    worker.start(folder,"render",settings)
 
 if __name__=="__main__":unittest.main()

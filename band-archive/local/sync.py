@@ -8,7 +8,7 @@ from scipy.signal import fftconvolve, butter, sosfilt
 
 RATE = 8000
 BAND = butter(3, [100, 3150], fs=RATE, btype="bandpass", output="sos")
-VERSION = "align-1.1"
+VERSION = "align-1.2"
 class Failure(Exception):
     pass
 
@@ -33,6 +33,9 @@ def probe(path):
         if s:
             s["seconds"]=float(s.get("duration",d["format"].get("duration",0)))
             s["start"]=float(s.get("start_time",0))
+            # FFmpeg input seeks are relative to the container timeline, not
+            # the stream selected by -map. A delayed camera mic is common.
+            s["file_start"]=float(d["format"].get("start_time",0))
     return out
 
 def checksum(path):
@@ -91,26 +94,31 @@ def analyze(mp4,wav,progress=lambda *x:None):
     if min(ref["seconds"],dur,ext["seconds"])<7:return dict(out,reason="TOO_SHORT")
     start=ref["start"]-video["start"]
     limit=min(dur,ref["seconds"]+start)
+    if limit-max(0,start)<7:return dict(out,reason="TOO_SHORT")
+    video_origin=video["start"]-video["file_start"]
     # Bounded windows even when both sources span hours.
     search=max(10,min(300,int(os.environ.get("BAND_SEARCH_SEC","90"))))
     pairs=[]
+    missed_interior=False
     for i,t in enumerate(np.linspace(max(1.4,start+1.4),limit-1.4,9)):
         t=float(t)
         pred=t if not pairs else t-(pairs[-1][1]-pairs[-1][0])
         span=search if not pairs else min(search, max(5,abs(t-pairs[-1][1])*.004+2))
         left=max(0,pred-span-1)
         right=min(ext["seconds"],pred+span+1)
+        hit=None
         if right-left>2:
-            x=extract(mp4,t-1-start,2)
+            x=extract(mp4,t-1+video_origin,2)
             y=extract(wav,left,right-left)
             hit=match(x,y)
             if hit:pairs.append((left+hit[0]+1,t,hit[1]))
+        if hit is None and 0<i<8:missed_interior=True
         progress(5+int(78*(i+1)/9))
     out.update(fit(pairs,9))
     if not out["reason"]:
         a=1+out["drift"]/1e6
         b=out["offset"]/1000
-        if b>max(5,dur*.05) or dur-(a*ext["seconds"]+b)>max(5,dur*.05) or ref["seconds"]<dur*.9:
+        if missed_interior or b>5 or dur-(a*ext["seconds"]+b)>5 or ref["seconds"]<dur*.9:
             out["reason"]="PARTIAL_RECORDING"
         elif pairs[-1][1]-pairs[0][1]<dur*.6:out["reason"]="LOW_CONFIDENCE"
     return out
@@ -127,6 +135,8 @@ def alignment(offset,drift,duration,gain=0):
 def preview(mp4,wav,offset,drift,where):
     video,ref,w=inspect(mp4,wav)
     dur=video["seconds"]
+    if not 0<=where<=1:raise Failure("INVALID_TIMING")
+    alignment(offset,drift,dur)
     t=max(0,(dur-7)*where)
     # Seek each input before filtering. Keep the same absolute relation after seeking.
     a=1+drift/1e6
@@ -135,9 +145,9 @@ def preview(mp4,wav,offset,drift,where):
     args=["-ss",e,"-i",wav]
     if ref:
         delta=ref["start"]-video["start"]
-        r=max(0,t-delta)
+        r=max(t,delta)+video["start"]-video["file_start"]
         args+=["-ss",r,"-i",mp4,"-filter_complex",
-        f"[0:a:0]{filt},aformat=channel_layouts=mono[ext];[1:a:0]{alignment((r+delta-t)*1000,0,7,-4)},aformat=channel_layouts=mono[ref];[ref][ext]join=inputs=2:channel_layout=stereo[out]","-map","[out]"]
+        f"[0:a:0]{filt},aformat=channel_layouts=mono[ext];[1:a:0]{alignment(max(0,delta-t)*1000,0,7,-4)},aformat=channel_layouts=mono[ref];[ref][ext]join=inputs=2:channel_layout=stereo[out]","-map","[out]"]
     else:args+=["-vn","-af",filt]
     return ff(*args,"-t",7,"-c:a","pcm_s16le","-f","wav","pipe:1").stdout
 
@@ -161,8 +171,8 @@ def spatial(path,v):
                         j=m.start()
                         if j<4: continue
                         length=int.from_bytes(block[j-4:j],"big")
+                        if not 8<=length<=1048576 or j-4+length>len(block):continue
                         box=block[j+4:j-4+length]
-                        if not 8<=length<=1048576 or len(box)!=length-8:continue
                         if name==b"uuid" and b"GSpherical" not in box:continue
                         if name==b"sv3d" and b"proj" not in box:continue
                         if name==b"proj" and b"equi" not in box:continue
@@ -183,11 +193,12 @@ def validate(mp4,out,required,channels):
     v=probe(mp4)["video"]
     result=probe(out)
     x,a=result["video"],result["audio"]
-    if not x or not a or any(v.get(k)!=x.get(k) for k in ("width","height","codec_name","r_frame_rate","nb_frames")) or abs(v["seconds"]-x["seconds"])>.05 or abs(a["seconds"]-x["seconds"])>.10 or a["channels"]!=channels or a["sample_rate"]!="48000" or a["codec_name"]!="aac":
+    if not x or not a or abs(a["start"]-x["start"])>.05 or any(v.get(k)!=x.get(k) for k in ("width","height","codec_name","r_frame_rate","nb_frames")) or abs(v["seconds"]-x["seconds"])>.05 or abs(a["seconds"]-x["seconds"])>.10 or a["channels"]!=channels or a["sample_rate"]!="48000" or a["codec_name"]!="aac":
         raise Failure("VALIDATION_FAILED")
     before=spatial(mp4,v)
     if before!=spatial(out,x):raise Failure("METADATA_CHANGED")
-    if required and not (any(q.get("projection")=="equirectangular" for q in before[0]) or b"equi" in before[1] or b"uuid" in before[1]):raise Failure("NO_360_METADATA")
+    if required and not any(q.get("projection")=="equirectangular" for q in before[0]):
+        raise Failure("NO_360_METADATA")
     if levels(out)[0]>=0:raise Failure("CLIPPING")
 
 def render(mp4,wav,out,offset,drift,required,progress=lambda *x:None):
@@ -195,12 +206,18 @@ def render(mp4,wav,out,offset,drift,required,progress=lambda *x:None):
     dur=video["seconds"]
     room(out.parent,mp4.stat().st_size+int(dur*26000))
     metadata=spatial(mp4,video)
-    if required and not any(metadata):raise Failure("NO_360_METADATA")
+    if required and not any(q.get("projection")=="equirectangular" for q in metadata[0]):
+        raise Failure("NO_360_METADATA")
+    alignment(offset,drift,dur)
+    if offset/1000>=dur or ext["seconds"]*(1+drift/1e6)+offset/1000<=0:
+        raise Failure("INVALID_TIMING")
     peak,lufs=levels(wav)
     gain=min(0,-2-peak)
     progress(25)
     tmp=out.with_suffix(".pending.mp4")
-    ff("-y","-i",mp4,"-i",wav,"-map","0:v:0","-map","1:a:0","-map_metadata","0",
+    # Stream copy preserves the first video packet timestamp. Shift that
+    # packet to zero to match the normalized external audio timeline.
+    ff("-y","-itsoffset",video["file_start"]-video["start"],"-i",mp4,"-i",wav,"-map","0:v:0","-map","1:a:0","-map_metadata","0",
        "-c:v","copy","-af",alignment(offset,drift,dur,gain),"-c:a","aac","-ar","48000",
        "-b:a","192k",*([] if any(metadata) else ["-movflags","+faststart"]),tmp)
     if any(metadata) and spatial(tmp,probe(tmp)["video"])!=metadata:

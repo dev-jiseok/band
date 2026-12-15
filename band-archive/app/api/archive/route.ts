@@ -1,12 +1,14 @@
 import { env } from "cloudflare:workers";
-import { eq, or } from "drizzle-orm";
+import { and, eq, or } from "drizzle-orm";
 import { z } from "zod";
 import { access, snapshot } from "../../store";
 import { members, band, records } from "@/db/schema";
 import { today, youtubeId } from "../../model";
+import { disposition, fileRange, mediaType, safeFilename } from "./media";
 const headers = {
   "Cache-Control": "private, no-store",
   "X-Content-Type-Options": "nosniff",
+  "Cross-Origin-Resource-Policy": "same-origin",
 };
 const fail = (error: string, status = 400) =>
   Response.json({ error }, { status, headers });
@@ -19,7 +21,7 @@ const videoSchema = z.object({
   venue: str,
   date,
   video: z.string().regex(/^[\w-]{11}$/),
-  duration: sec.optional(),
+  duration: sec.positive().optional(),
   surround: z.boolean(),
   image: num.int().min(0).max(4),
   chapters: z.array(z.object({ title: str, second: sec })).max(100),
@@ -32,10 +34,10 @@ const asset = z.object({
 });
 const result = z.object({
   job: z.string().regex(/^[a-f0-9]{64}$/),
-  audioOffsetMs: num,
-  audioDriftPpm: num,
+  audioOffsetMs: num.min(-86400000).max(86400000),
+  audioDriftPpm: num.gt(-20000).lt(20000),
   audioSyncConfidence: num.min(0).max(1),
-  audioProcessedAt: num.int(),
+  audioProcessedAt: num.int().positive(),
   surround: z.boolean(),
 });
 export async function GET(req: Request) {
@@ -47,39 +49,37 @@ export async function GET(req: Request) {
   const r = await a.db.select().from(records).where(eq(records.id, id)).get();
   if (!r || !["score", "sound"].includes(r.kind))
     return fail("파일이 없습니다.", 404);
-  const object = await env.BUCKET!.get(id);
+  const { filename, bytes } = JSON.parse(r.data);
+  const rangeHeader = req.headers.get("range");
+  const range = rangeHeader ? fileRange(rangeHeader, bytes) : undefined;
+  if (range === null)
+    return new Response(null, {
+      status: 416,
+      headers: {
+        ...headers,
+        "Accept-Ranges": "bytes",
+        "Content-Range": "bytes */" + bytes,
+      },
+    });
+  const object = await env.BUCKET!.get(id, range ? { range } : undefined);
   if (!object) return fail("파일이 없습니다.", 404);
   return new Response(object.body as unknown as BodyInit, {
+    status: range ? 206 : 200,
     headers: {
       ...headers,
       "Content-Type":
         object.httpMetadata?.contentType || "application/octet-stream",
-      "Content-Length": String(object.size),
-      "Content-Disposition":
-        (p.has("download") ? "attachment" : "inline") +
-        "; filename*=UTF-8''" +
-        encodeURIComponent(JSON.parse(r.data).filename),
+      "Accept-Ranges": "bytes",
+      "Content-Length": String(range?.length ?? object.size),
+      ...(range
+        ? {
+            "Content-Range": `bytes ${range.offset}-${range.offset + range.length - 1}/${object.size}`,
+          }
+        : {}),
+      "Content-Disposition": disposition(filename, p.has("download")),
       "Content-Security-Policy": "sandbox; default-src 'none'",
     },
   });
-}
-function typeOf(b: Uint8Array, sound: boolean) {
-  const hex = Array.from(b.slice(0, 8))
-    .map((n) => n.toString(16).padStart(2, "0"))
-    .join("");
-  if (sound)
-    return hex.startsWith("494433") || (b[0] === 255 && (b[1] & 254) === 250)
-      ? "audio/mpeg"
-      : b[0] === 255 && (b[1] & 246) === 240
-        ? "audio/aac"
-        : "";
-  return hex.startsWith("255044462d")
-    ? "application/pdf"
-    : hex.startsWith("89504e470d0a1a0a")
-      ? "image/png"
-      : hex.startsWith("ffd8ff")
-        ? "image/jpeg"
-        : "";
 }
 export async function POST(req: Request) {
   if (
@@ -100,7 +100,12 @@ export async function POST(req: Request) {
     )
       return fail("파일이 너무 큽니다.");
     const form = multi ? await req.formData() : null;
-    const d = form ? JSON.parse(String(form.get("data"))) : await req.json();
+    const metadata = form ? form.get("data") : await req.text();
+    if (typeof metadata !== "string" || metadata.length > 64000)
+      return fail("등록할 정보를 확인해 주세요.");
+    const d = JSON.parse(metadata);
+    if (!d || typeof d.kind !== "string")
+      return fail("등록할 정보를 확인해 주세요.");
     const { kind } = d;
     const row = {
       id: crypto.randomUUID(),
@@ -145,10 +150,60 @@ export async function POST(req: Request) {
             .onConflictDoNothing();
         else await db.delete(members).where(eq(members.email, email));
       }
+    } else if (kind === "editSession" || kind === "editEvent") {
+      const id = str.parse(d.id);
+      const saved = await db
+        .select()
+        .from(records)
+        .where(eq(records.id, id))
+        .get();
+      if (
+        !saved ||
+        saved.kind !== (kind === "editSession" ? "session" : "event") ||
+        (!owner && saved.uid !== uid)
+      )
+        return fail("수정 권한이 없습니다.", 403);
+      const previous = JSON.parse(saved.data);
+      const common = z.object({ date, venue: str, title: str });
+      const changes =
+        kind === "editSession"
+          ? common.extend({ chapters: videoSchema.shape.chapters }).parse(d)
+          : common
+              .extend({ time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/) })
+              .parse(d);
+      if ("chapters" in changes) {
+        changes.chapters.sort((a, b) => a.second - b.second);
+        if (
+          changes.chapters.some(
+            (item, i) =>
+              item.second === changes.chapters[i - 1]?.second ||
+              (previous.duration && item.second >= previous.duration),
+          )
+        )
+          return fail("곡의 시작 시간이 겹치거나 영상 길이를 벗어났습니다.");
+      }
+      const updated = await db
+        .update(records)
+        .set({ data: JSON.stringify({ ...previous, ...changes }) })
+        .where(and(eq(records.id, id), eq(records.data, saved.data)))
+        .returning({ id: records.id })
+        .get();
+      if (!updated)
+        return fail(
+          "다른 변경사항이 있습니다. 새로고침 후 다시 수정하세요.",
+          409,
+        );
     } else if (kind === "session") {
       const v = videoSchema.parse({ ...d, video: youtubeId(d.video || "") });
       if (v.duration && v.chapters.some((c) => c.second >= v.duration!))
         return fail("곡 시작 시간이 영상을 벗어났습니다.");
+      v.chapters.sort((a, b) => a.second - b.second);
+      if (
+        v.chapters.some(
+          (c, i) => i > 0 && c.second === v.chapters[i - 1].second,
+        )
+      )
+        return fail("곡마다 서로 다른 시작 시간을 입력하세요.");
       let audio = {};
       if (d.proof || d.audioSource === "external_recording") {
         if (!owner || !group.workerKey || !d.proof)
@@ -200,17 +255,14 @@ export async function POST(req: Request) {
         file.size > (sound ? 50 : 20) * 1024 * 1024
       )
         return fail("파일 용량을 확인하세요.");
-      const type = typeOf(
-        new Uint8Array(await file.slice(0, 16).arrayBuffer()),
-        sound,
-      );
+      const filename = safeFilename(file.name);
+      const type = await mediaType(file, filename, sound);
       if (!type)
         return fail(
           sound
             ? "MP3 또는 AAC 파일을 확인하세요."
             : "PDF, JPG 또는 PNG 파일만 올릴 수 있습니다.",
         );
-      const filename = file.name.replace(/[\\/\u0000-\u001f]/g, "").slice(-160);
       const data = JSON.stringify({
         ...meta,
         filename,
@@ -223,6 +275,11 @@ export async function POST(req: Request) {
         { httpMetadata: { contentType: type } },
       );
       try {
+        // The upload may have taken long enough for this member to lose access.
+        if (!owner && !(await access())) {
+          await env.BUCKET!.delete(row.id);
+          return fail("밴드에 접근할 수 없습니다.", 403);
+        }
         await db
           .insert(records)
           .values({ ...row, audioAssetId: sound ? row.id : null, data });
@@ -252,13 +309,11 @@ export async function POST(req: Request) {
       const len = parent ? JSON.parse(parent.data).duration : 48;
       if (len && item.second >= len)
         return fail("영상 길이 안의 시간을 입력하세요.");
-      await db
-        .insert(records)
-        .values({
-          ...row,
-          parent: item.parent,
-          data: JSON.stringify({ ...item, date: today() }),
-        });
+      await db.insert(records).values({
+        ...row,
+        parent: item.parent,
+        data: JSON.stringify({ ...item, date: today() }),
+      });
     } else if (kind === "event") {
       const info = z
         .object({
@@ -289,12 +344,31 @@ export async function POST(req: Request) {
       const r = await db.select().from(records).where(eq(records.id, id)).get();
       if (!r || (!owner && uid !== r.uid))
         return fail("삭제 권한이 없습니다.", 403);
-      if (["score", "sound"].includes(r.kind)) await env.BUCKET!.delete(id);
-      await db
-        .delete(records)
-        .where(or(eq(records.id, id), eq(records.parent, id)));
+      if (r.kind === "score" || r.kind === "sound") {
+        // Remove the pointer first. A D1 write failure must leave the file
+        // intact. Only the request that removed the pointer owns cleanup.
+        const removed = await db
+          .delete(records)
+          .where(eq(records.id, id))
+          .returning()
+          .get();
+        if (removed) {
+          try {
+            await env.BUCKET!.delete(id);
+          } catch {
+            await db.insert(records).values(removed).onConflictDoNothing();
+            return fail("파일을 삭제하지 못했습니다. 다시 시도해 주세요.", 503);
+          }
+        }
+      } else {
+        await db
+          .delete(records)
+          .where(or(eq(records.id, id), eq(records.parent, id)));
+      }
     } else return fail("지원하지 않는 요청입니다.");
-    return Response.json(await snapshot((await access())!), { headers });
+    const current = await access();
+    if (!current) return fail("밴드에 접근할 수 없습니다.", 403);
+    return Response.json(await snapshot(current), { headers });
   } catch (e) {
     if (e instanceof z.ZodError || e instanceof SyntaxError)
       return fail("입력값과 파일 형식을 확인해 주세요.");

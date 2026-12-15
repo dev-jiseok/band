@@ -18,12 +18,23 @@ export async function access() {
   if (!group) return null;
   const owner = uid === group.owner;
   if (!owner) {
-    await db
-      .update(members)
-      .set({ uid, name })
-      .where(and(eq(members.email, email), isNull(members.uid)));
-    if (!(await db.select().from(members).where(eq(members.uid, uid)).get()))
-      return null;
+    // Bind a pending invitation once. Existing members are identified by the
+    // stable site user ID, even if their account email subsequently changes.
+    const member = () =>
+      db
+        .select({ uid: members.uid })
+        .from(members)
+        .where(eq(members.uid, uid))
+        .get();
+    if (!(await member())) {
+      const claimed = await db
+        .update(members)
+        .set({ uid, name })
+        .where(and(eq(members.email, email), isNull(members.uid)))
+        .returning({ uid: members.uid })
+        .get();
+      if (!claimed && !(await member())) return null;
+    }
   }
   return { db, group, owner, uid, name, email };
 }
@@ -35,7 +46,26 @@ export async function snapshot({
   uid,
   name,
 }: Account): Promise<State> {
-  const rows = await db.select().from(records).orderBy(desc(records.created));
+  // Only expose fields used by the archive. Keep worker job IDs and errors local to the server.
+  const rows = await db
+    .select({
+      id: records.id,
+      kind: records.kind,
+      uid: records.uid,
+      author: records.author,
+      parent: records.parent,
+      video: records.video,
+      audioSource: records.audioSource,
+      audioSyncStatus: records.audioSyncStatus,
+      audioOffsetMs: records.audioOffsetMs,
+      audioDriftPpm: records.audioDriftPpm,
+      audioSyncConfidence: records.audioSyncConfidence,
+      audioProcessedAt: records.audioProcessedAt,
+      data: records.data,
+      created: records.created,
+    })
+    .from(records)
+    .orderBy(desc(records.created));
   return {
     user: name,
     owner,
@@ -47,12 +77,14 @@ export async function snapshot({
           .select({ name: members.name, email: members.email })
           .from(members)
       : [],
-    entries: rows.map(
-      ({ data, uid: who, job, audioErrorCode, audioAssetId, ...meta }) => ({
+    entries: rows
+      .filter(
+        ({ parent }) => group.samples || !parent || !/^demo[0-4]$/.test(parent),
+      )
+      .map(({ data, uid: who, ...meta }) => ({
         ...JSON.parse(data),
         ...meta,
         mine: uid === who || owner,
-      }),
-    ),
+      })),
   };
 }

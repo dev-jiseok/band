@@ -6,8 +6,11 @@ import { readFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
+import { requireWorkerVersion } from "../app/transfer.ts";
 const dir = await mkdtemp(join(tmpdir(), "ba-local-"));
-const origin = "http://127.0.0.1:5197",
+const port = Number(process.env.BAND_QA_PORT || 5197);
+assert.ok(Number.isInteger(port) && port > 0 && port <= 65535);
+const origin = "http://127.0.0.1:" + port,
   server = origin + "/api/archive";
 const auth = await fetch(origin + "/signin-with-chatgpt?return_to=/", {
   redirect: "manual",
@@ -26,34 +29,40 @@ const api = async (data) =>
     headers: { cookie, "X-Band": "1", "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
-const worker = spawn("python3", ["local/worker.py", "--origin", origin], {
-  env: { ...process.env, BAND_WORKDIR: dir },
-  stdio: ["ignore", "pipe", "inherit"],
-});
+const worker = spawn(
+  process.env.BAND_PYTHON || "python3",
+  ["local/worker.py", "--origin", origin, "--port", "0"],
+  {
+    env: { ...process.env, BAND_WORKDIR: dir },
+    stdio: ["ignore", "pipe", "inherit"],
+  },
+);
 try {
-  await Promise.race([
+  const [greeting] = await Promise.race([
     once(worker.stdout, "data"),
     once(worker, "exit").then(() => {
       throw Error("worker startup failed");
     }),
   ]);
+  // The first address on this line is the allowed web origin, not the worker.
+  const match = String(greeting).match(/· 127\.0\.0\.1:([0-9]+)/);
+  assert.ok(match, "No loopback worker address");
+  const workerBase = "http://127.0.0.1:" + match[1];
   const key = (await readFile(join(dir, "pair.key"), "utf8")).trim();
   const workerKey = createHash("sha256").update(key).digest("hex");
   const send = async (route, body = {}, opts = "", useKey = true) => {
-    const r = await fetch(
-      "http://127.0.0.1:43128/" + route + "?id=" + task + opts,
-      {
-        method: "POST",
-        headers: {
-          Origin: origin,
-          Authorization: "Bearer " + (useKey ? key : "wrong"),
-        },
-        body: Buffer.isBuffer(body) ? body : JSON.stringify(body),
+    const r = await fetch(workerBase + "/" + route + "?id=" + task + opts, {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        Authorization: "Bearer " + (useKey ? key : "wrong"),
       },
-    );
+      body: Buffer.isBuffer(body) ? body : JSON.stringify(body),
+    });
     return r;
   };
   assert.equal((await send("ping", {}, "", false)).status, 403);
+  requireWorkerVersion(await (await send("ping")).json());
   assert.equal(
     (
       await api({
@@ -66,7 +75,7 @@ try {
     200,
   );
   execFileSync(
-    "python3",
+    process.env.BAND_PYTHON || "python3",
     [
       "-c",
       "from test_worker import sphere_fixture; import pathlib,sys; sphere_fixture(pathlib.Path(sys.argv[1]))",
@@ -86,12 +95,17 @@ try {
   ]);
   for (const kind of ["mp4", "wav"]) {
     const bytes = await readFile(join(dir, "test." + kind));
-    const r = await send(
-      "chunk",
-      bytes,
-      "&kind=" + kind + "&start=0&total=" + bytes.length,
-    );
-    assert.ok(r.ok);
+    const part = bytes.subarray(0, 2048);
+    const sendChunk = (piece, start) =>
+      send(
+        "chunk",
+        piece,
+        "&kind=" + kind + "&start=" + start + "&total=" + bytes.length,
+      );
+    assert.ok((await sendChunk(part, 0)).ok);
+    assert.ok((await sendChunk(part, 0)).ok);
+    assert.equal((await (await send("status")).json()).copies[kind].size, 2048);
+    assert.ok((await sendChunk(bytes.subarray(2048), 2048)).ok);
   }
   async function poll(route, params) {
     let s = await (await send(route, params)).json();
@@ -123,8 +137,15 @@ try {
   });
   assert.equal(d.status, "ready");
   assert.equal(
-    (await (await send("slice", { start: 0, end: 80 })).arrayBuffer())
-      .byteLength,
+    (await send("slice", { start: 0, end: 80, job: "wrong" })).status,
+    422,
+  );
+  assert.equal(
+    (
+      await (
+        await send("slice", { start: 0, end: 80, job: d.job })
+      ).arrayBuffer()
+    ).byteLength,
     80,
   );
   const data = {
@@ -145,7 +166,8 @@ try {
   assert.equal(bad.status, 403);
   const r = await api(data);
   assert.equal(r.status, 200);
-  const session = (await r.json()).entries[0];
+  const session = (await r.json()).entries.find((e) => e.video === data.video);
+  assert.ok(session);
   try {
     assert.equal(session.audioSource, "external_recording");
     assert.equal(session.audioSyncStatus, "ready");
@@ -161,12 +183,19 @@ try {
     "PASS loopback auth, explicit file pairing, preview, approval, validated 360 copy, signed record, replay rejection, verification",
   );
 } finally {
-  await api({
-    kind: "settings",
-    google: initial.google,
-    samples: initial.samples,
-    workerKey: null,
-  });
-  worker.kill();
-  await rm(dir, { recursive: true, force: true });
+  try {
+    await api({
+      kind: "settings",
+      google: initial.google,
+      samples: initial.samples,
+      workerKey: null,
+    });
+  } finally {
+    if (worker.exitCode === null && worker.signalCode === null && worker.pid) {
+      const closed = once(worker, "exit");
+      worker.kill();
+      await closed;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
 }

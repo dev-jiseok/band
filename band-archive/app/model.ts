@@ -178,3 +178,40 @@ export function sampleData(): Entry[] {
     },
   ];
 }
+
+export function groupUpload(files: File[]) {
+  if (files.length === 0 || files.some((f) => !f.size))
+    throw Error("빈 파일은 올릴 수 없습니다.");
+  const mp4 = files.find((f) => /\.mp4$/i.test(f.name));
+  const wav = files.find((f) => /\.wav$/i.test(f.name));
+  if (files.length > 1 && !(files.length === 2 && mp4 && wav))
+    throw Error(
+      "한 번에 파일 한 개 또는 같은 합주의 MP4와 WAV 한 쌍을 넣어 주세요.",
+    );
+  if (mp4 || wav) return { kind: "video" as const, file: mp4, wav };
+  const file = files[0];
+  if (/\.(mp3|aac)$/i.test(file.name)) return { kind: "sound" as const, file };
+  if (/\.(pdf|png|jpe?g)$/i.test(file.name))
+    return { kind: "score" as const, file };
+  throw Error("MP4, WAV, PDF, JPG, PNG, MP3, AAC 파일을 지원합니다.");
+}
+
+export function suggestAsset(filename: string) {
+  const stem = filename.replace(/\.[^.]*$/, "").trim();
+  const match = stem.match(
+    /(?:\s*[-_]\s*|\s*[(\[])(기타|드럼|키보드|베이스|보컬|전체 합주|기타 악기)[)\]]?$/,
+  );
+  const text = (match ? stem.slice(0, match.index) : stem).trim();
+  const segments = text.split(/\s+[-–—]\s+/);
+  const artist = segments.length > 1 ? segments.shift()!.trim() : "";
+  return {
+    artist: artist.slice(0, 120),
+    title: segments.join(" - ").trim().slice(0, 100),
+    part: match?.[1] ?? parts[0],
+  };
+}
+export function hasStarted(date: string, time: string, now = Date.now()) {
+  return (
+    date + "T" + time < new Date(now + 32400000).toISOString().slice(0, 16)
+  );
+}
